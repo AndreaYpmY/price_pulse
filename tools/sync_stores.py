@@ -1,12 +1,40 @@
 #!/usr/bin/env python3
 """
-PricePulse — Script Operatore per Sincronizzazione Anagrafica Supermercati
-===========================================================================
+===============================================================================
+GUIDA RAPIDA ALL'USO — tools/sync_stores.py
+===============================================================================
+Sincronizza l'anagrafica dei supermercati reali da OpenStreetMap (Overpass API
+con fallback automatico su Photon) nella collezione `stores` di Firestore,
+assegnando ID leggibili con prefisso città (`cs_001`, `rm_001`, `mi_001`, ...).
 
-Interroga OpenStreetMap tramite Overpass API (query Bounding Box ottimizzata)
-con fallback automatico su Photon OSM API, e sincronizza in modo idempotente
-la collezione `stores` su Cloud Firestore.
+NOTA SUI DUPLICATI (IDEMPOTENZA):
+Lo script ordina alfabeticamente i punti vendita prima di numerarli e usa
+richieste HTTP PATCH su `stores/{prefisso}_{numero}`: eseguirlo più volte
+sulla stessa città NON crea duplicati, ma aggiorna gli stessi documenti.
+
+COMANDI PRINCIPALI:
+1. Import standard Cosenza (cs_001..cs_040, senza cancellare il resto):
+     python3 tools/sync_stores.py --city cosenza
+
+2. Reset completo di `stores` + import pulito di Cosenza:
+     python3 tools/sync_stores.py --clear --city cosenza
+
+3. Aggiungere altre città (es. Roma -> rm_001..., Milano -> mi_001...):
+     python3 tools/sync_stores.py --city roma --limit 25
+     python3 tools/sync_stores.py --city milano --limit 25
+
+4. Città personalizzata con coordinate e prefisso su misura:
+     python3 tools/sync_stores.py --city rende --prefix rnd --lat 39.365 --lng 16.225 --radius 5000
+
+5. Anteprima a vuoto senza scrivere su Firestore (`--dry-run`):
+     python3 tools/sync_stores.py --city cosenza --dry-run
+
+6. Svuotare completamente la collezione `stores` senza reimportare:
+     python3 tools/sync_stores.py --clear-only
+===============================================================================
 """
+
+from __future__ import annotations
 
 import argparse
 import json
@@ -28,8 +56,20 @@ OVERPASS_ENDPOINTS = [
 
 PHOTON_API_URL = "https://photon.komoot.io/api/"
 
-DEFAULT_LAT = 39.3350   # Area urbana Cosenza - Rende - UNICAL
-DEFAULT_LNG = 16.2450
+CITY_PRESETS: dict[str, dict[str, float | str]] = {
+    "cosenza": {"prefix": "cs", "lat": 39.3350, "lng": 16.2450},
+    "cs":      {"prefix": "cs", "lat": 39.3350, "lng": 16.2450},
+    "roma":    {"prefix": "rm", "lat": 41.9028, "lng": 12.4964},
+    "rm":      {"prefix": "rm", "lat": 41.9028, "lng": 12.4964},
+    "ro":      {"prefix": "rm", "lat": 41.9028, "lng": 12.4964},
+    "milano":  {"prefix": "mi", "lat": 45.4642, "lng": 9.1900},
+    "mi":      {"prefix": "mi", "lat": 45.4642, "lng": 9.1900},
+    "napoli":  {"prefix": "na", "lat": 40.8518, "lng": 14.2681},
+    "torino":  {"prefix": "to", "lat": 45.0703, "lng": 7.6869},
+    "bologna": {"prefix": "bo", "lat": 44.4949, "lng": 11.3426},
+    "firenze": {"prefix": "fi", "lat": 43.7696, "lng": 11.2558},
+}
+
 DEFAULT_RADIUS_M = 15000
 
 
@@ -42,7 +82,7 @@ def detect_firebase_project_id() -> str:
     for path in candidates:
         if path.is_file():
             content = path.read_text(encoding="utf-8")
-            match = re.search(r"projectId:\s*'([^']+)'", content)
+            match = re.search(r"projectId:\s*['\"]([^'\"]+)['\"]", content)
             if match:
                 return match.group(1)
 
@@ -50,6 +90,44 @@ def detect_firebase_project_id() -> str:
         "Impossibile trovare 'projectId' in lib/firebase_options.dart. "
         "Esegui lo script dalla radice del progetto oppure passa --project-id."
     )
+
+
+def clear_all_stores(project_id: str, dry_run: bool = False) -> int:
+    """Elimina tutti i documenti dalla collezione `stores` su Firestore."""
+    base_url = (
+        f"https://firestore.googleapis.com/v1/projects/{project_id}"
+        "/databases/(default)/documents/stores"
+    )
+    deleted = 0
+
+    while True:
+        req = urllib.request.Request(f"{base_url}?pageSize=200", method="GET")
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+
+        docs = data.get("documents", [])
+        if not docs:
+            break
+
+        for doc in docs:
+            doc_name = doc.get("name", "")
+            doc_id = doc_name.split("/")[-1]
+            if dry_run:
+                print(f"  [DRY-RUN] Eliminerebbe stores/{doc_id}")
+                deleted += 1
+                continue
+
+            del_url = f"https://firestore.googleapis.com/v1/{doc_name}"
+            del_req = urllib.request.Request(del_url, method="DELETE")
+            with urllib.request.urlopen(del_req, timeout=15):
+                pass
+            deleted += 1
+            print(f"  [DEL] stores/{doc_id}")
+
+        if dry_run:
+            break
+
+    return deleted
 
 
 def haversine_meters(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
@@ -89,7 +167,7 @@ def fetch_from_overpass(lat: float, lng: float, radius_m: int) -> list[dict]:
             endpoint,
             data=encoded_data,
             headers={
-                "User-Agent": "PricePulse-StoreSync/1.2 (academic-project)",
+                "User-Agent": "PricePulse-StoreSync/1.3 (academic-project)",
                 "Accept": "application/json",
             },
         )
@@ -104,6 +182,7 @@ def fetch_from_overpass(lat: float, lng: float, radius_m: int) -> list[dict]:
     if raw_data is None:
         return []
 
+    seen_coords: set[tuple[str, float, float]] = set()
     stores: list[dict] = []
     for element in raw_data.get("elements", []):
         tags = element.get("tags", {})
@@ -116,7 +195,8 @@ def fetch_from_overpass(lat: float, lng: float, radius_m: int) -> list[dict]:
         if el_lat is None or el_lng is None:
             continue
 
-        if haversine_meters(lat, lng, float(el_lat), float(el_lng)) > radius_m:
+        f_lat, f_lng = float(el_lat), float(el_lng)
+        if haversine_meters(lat, lng, f_lat, f_lng) > radius_m:
             continue
 
         street = (tags.get("addr:street") or "").strip()
@@ -126,12 +206,16 @@ def fetch_from_overpass(lat: float, lng: float, radius_m: int) -> list[dict]:
             else base_name
         )
 
+        dedup_key = (display_name.lower(), round(f_lat, 4), round(f_lng, 4))
+        if dedup_key in seen_coords:
+            continue
+        seen_coords.add(dedup_key)
+
         stores.append(
             {
-                "id": f"osm_{element['type']}_{element['id']}",
                 "name": display_name,
-                "lat": float(el_lat),
-                "lng": float(el_lng),
+                "lat": f_lat,
+                "lng": f_lng,
             }
         )
 
@@ -167,7 +251,7 @@ def fetch_from_photon(lat: float, lng: float, radius_m: int) -> list[dict]:
         )
         req = urllib.request.Request(
             f"{PHOTON_API_URL}?{params}",
-            headers={"User-Agent": "PricePulse-StoreSync/1.2 (academic-project)"},
+            headers={"User-Agent": "PricePulse-StoreSync/1.3 (academic-project)"},
         )
         try:
             with urllib.request.urlopen(req, timeout=15) as resp:
@@ -189,17 +273,15 @@ def fetch_from_photon(lat: float, lng: float, radius_m: int) -> list[dict]:
             if haversine_meters(lat, lng, el_lat, el_lng) > radius_m:
                 continue
 
-            osm_type_map = {"N": "node", "W": "way", "R": "relation"}
-            osm_type = osm_type_map.get(props.get("osm_type", ""), "node")
             osm_id = props.get("osm_id")
             base_name = (props.get("name") or "").strip()
             if not osm_id or not base_name:
                 continue
 
-            doc_id = f"osm_{osm_type}_{osm_id}"
-            if doc_id in seen_ids:
+            raw_key = f"{props.get('osm_type', 'N')}_{osm_id}"
+            if raw_key in seen_ids:
                 continue
-            seen_ids.add(doc_id)
+            seen_ids.add(raw_key)
 
             street = (props.get("street") or "").strip()
             display_name = (
@@ -210,7 +292,6 @@ def fetch_from_photon(lat: float, lng: float, radius_m: int) -> list[dict]:
 
             stores.append(
                 {
-                    "id": doc_id,
                     "name": display_name,
                     "lat": el_lat,
                     "lng": el_lng,
@@ -248,13 +329,28 @@ def upsert_store_to_firestore(project_id: str, store: dict) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Sincronizza i supermercati reali da OpenStreetMap su Firebase Firestore."
+        description="Sincronizza i supermercati reali da OpenStreetMap su Firebase Firestore con ID leggibili."
     )
-    parser.add_argument("--lat", type=float, default=DEFAULT_LAT, help="Latitudine centro ricerca")
-    parser.add_argument("--lng", type=float, default=DEFAULT_LNG, help="Longitudine centro ricerca")
+    parser.add_argument(
+        "--city",
+        type=str,
+        default="cosenza",
+        help="Città preset (es. cosenza, roma, milano, napoli, torino, bologna, firenze) [default: cosenza]",
+    )
+    parser.add_argument(
+        "--prefix",
+        type=str,
+        default=None,
+        help="Prefisso personalizzato per gli ID (es. cs, rm, mi). Se omesso usa quello della città.",
+    )
+    parser.add_argument("--lat", type=float, default=None, help="Latitudine centro ricerca (sovrascrive --city)")
+    parser.add_argument("--lng", type=float, default=None, help="Longitudine centro ricerca (sovrascrive --city)")
     parser.add_argument("--radius", type=int, default=DEFAULT_RADIUS_M, help="Raggio in metri (default: 15000)")
+    parser.add_argument("--limit", type=int, default=40, help="Numero massimo di supermercati da importare (default: 40)")
     parser.add_argument("--project-id", type=str, default=None, help="ID progetto Firebase (opzionale)")
-    parser.add_argument("--dry-run", action="store_true", help="Mostra i risultati senza scrivere su Firestore")
+    parser.add_argument("--clear", action="store_true", help="Elimina prima tutti i documenti esistenti in `stores`")
+    parser.add_argument("--clear-only", action="store_true", help="Elimina tutti i documenti in `stores` ed esce senza importare")
+    parser.add_argument("--dry-run", action="store_true", help="Mostra i risultati senza scrivere/cancellare su Firestore")
     args = parser.parse_args()
 
     try:
@@ -264,16 +360,53 @@ def main() -> int:
         return 1
 
     print(f"Progetto Firebase : {project_id}")
-    print(f"Area di ricerca   : ({args.lat}, {args.lng}) — raggio {args.radius} m")
+
+    if args.clear or args.clear_only:
+        print("Pulizia collezione `stores` su Firestore in corso...")
+        deleted = clear_all_stores(project_id, dry_run=args.dry_run)
+        label = "trovati (dry-run)" if args.dry_run else "eliminati"
+        print(f"Collezione `stores`: {deleted} documenti {label}.\n")
+        if args.clear_only:
+            return 0
+
+    city_key = args.city.strip().lower()
+    preset = CITY_PRESETS.get(city_key)
+
+    if preset:
+        lat = args.lat if args.lat is not None else float(preset["lat"])
+        lng = args.lng if args.lng is not None else float(preset["lng"])
+        prefix = (args.prefix or str(preset["prefix"])).strip().lower()
+    else:
+        if args.lat is None or args.lng is None:
+            print(
+                f"[ERRORE] Città '{args.city}' non nei preset ({', '.join(CITY_PRESETS)}). "
+                "Specifica anche --lat e --lng.",
+                file=sys.stderr,
+            )
+            return 1
+        lat = args.lat
+        lng = args.lng
+        prefix = (args.prefix or re.sub(r"[^a-z]", "", city_key)[:2] or "st").lower()
+
+    print(f"Città / Prefisso  : {args.city} -> '{prefix}_001', '{prefix}_002', ...")
+    print(f"Area di ricerca   : ({lat}, {lng}) — raggio {args.radius} m")
     print("Ricerca supermercati OpenStreetMap in corso...")
 
-    stores = fetch_from_overpass(args.lat, args.lng, args.radius)
+    stores = fetch_from_overpass(lat, lng, args.radius)
     if not stores:
-        stores = fetch_from_photon(args.lat, args.lng, args.radius)
+        stores = fetch_from_photon(lat, lng, args.radius)
 
     if not stores:
         print("[ERRORE] Nessun supermercato recuperato.", file=sys.stderr)
         return 1
+
+    # Ordina alfabeticamente prima di numerare, così cs_001, cs_002... sono ordinati e stabili
+    stores.sort(key=lambda s: (s["name"].lower(), s["lat"], s["lng"]))
+    if args.limit > 0:
+        stores = stores[: args.limit]
+
+    for idx, store in enumerate(stores, start=1):
+        store["id"] = f"{prefix}_{idx:03d}"
 
     print(f"\nTrovati {len(stores)} punti vendita. Sincronizzazione con Firestore:\n")
 
@@ -286,10 +419,10 @@ def main() -> int:
 
         try:
             upsert_store_to_firestore(project_id, store)
-            print(f"  [OK] {store['name']} ({store['lat']:.5f}, {store['lng']:.5f})")
+            print(f"  [OK] {store['id']} -> {store['name']} ({store['lat']:.5f}, {store['lng']:.5f})")
             synced += 1
         except urllib.error.URLError as exc:
-            print(f"  [ERRORE] {store['name']}: {exc}", file=sys.stderr)
+            print(f"  [ERRORE] {store['id']} ({store['name']}): {exc}", file=sys.stderr)
 
     mode = "anteprima completata" if args.dry_run else "sincronizzati su Firestore"
     print(f"\nRiepilogo: {synced}/{len(stores)} supermercati {mode}.")

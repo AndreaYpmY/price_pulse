@@ -9,85 +9,22 @@ su Cloud Firestore tramite API REST, leggendo il projectId da
 
 COMPORTAMENTO AUTOMATICO:
 - `createdAt`: se omesso, vuoto o nullo, viene generato automaticamente con il
-  timestamp attuale in millisecondi (`int(time.time() * 1000)`). Se passi un
-  timestamp a 10 cifre (secondi), viene convertito in millisecondi.
+  timestamp attuale in millisecondi (`int(time.time() * 1000)`).
+  Supporta anche `"offsetMinutes": -120` per generare un timestamp relativo
+  (es. 2 ore fa) utile nei dataset dimostrativi.
 - `reporterId`: se omesso, vuoto o nullo, viene impostato automaticamente su
-  `default_test_user` (utile per simulare segnalazioni di altri utenti ed
-  evitare auto-notifiche dal proprio dispositivo).
-- Dati supermercato: se passi solo `--store-id` (o `storeId` nel JSON), lo
-  script prova a recuperare in automatico `storeName`, `lat` e `lng` dalla
-  collezione `stores` su Firestore.
+  `default_test_user` (simula un altro utente della community).
+- Dati supermercato:
+  * Se passi `storeId`, recupera `storeName`, `lat` e `lng` da Firestore.
+  * Se passi `storeIndex` (es. 0, 1, 2...), seleziona automaticamente l'N-esimo
+    supermercato locale (lat < 42.0, area Cosenza) ordinato per nome, così i
+    file JSON funzionano subito senza dover copiare gli ID a mano.
 
--------------------------------------------------------------------------------
-1. MODALITÀ GUIDATA INTERATTIVA (dal terminale)
--------------------------------------------------------------------------------
-Utile quando vuoi scegliere il supermercato da elenco e digitare i valori a mano:
-
-  python3 tools/add_price_report.py
-  # oppure esplicitamente:
-  python3 tools/add_price_report.py -i
-  python3 tools/add_price_report.py --interactive
-
--------------------------------------------------------------------------------
-2. INSERIMENTO DIRETTO DA SHELL (con flag)
--------------------------------------------------------------------------------
-Inserisce un singolo prodotto passando i parametri direttamente da comando:
-
-  python3 tools/add_price_report.py \
-    --product "Pasta Barilla Spaghetti n.5 500g" \
-    --price 1.09 \
-    --store-id "osm_node_123456789"
-
-Con `reporterId` e `createdAt` personalizzati:
-
-  python3 tools/add_price_report.py \
-    --product "Latte Granarolo 1L" \
-    --price 1.35 \
-    --store-id "osm_node_123456789" \
-    --reporter-id "utente_test_2" \
-    --created-at 1795285860000
-
-Anche senza `store-id` su Firestore, indicando nome e coordinate a mano:
-
-  python3 tools/add_price_report.py \
-    --product "Olio Extra Vergine 1L" \
-    --price 6.90 \
-    --store-name "Conad Via Roma" \
-    --lat 39.36 \
-    --lng 16.22
-
--------------------------------------------------------------------------------
-3. INSERIMENTO DA FILE JSON
--------------------------------------------------------------------------------
-Accetta una lista di oggetti `[ {...}, {...} ]`, un singolo oggetto `{...}`,
-oppure un oggetto con chiave `"reports"` o `"products"`:
-
-  python3 tools/add_price_report.py --json tools/sample_reports.json
-
-Esempio di struttura JSON (i campi `createdAt` e `reporterId` sono opzionali):
-[
-  {
-    "productName": "Pasta Barilla Spaghetti n.5 500g",
-    "price": 1.09,
-    "storeId": "osm_node_123456789"
-  },
-  {
-    "productName": "Caffè Lavazza 250g",
-    "price": 3.49,
-    "storeId": "osm_node_123456789",
-    "reporterId": "altro_utente",
-    "createdAt": 1795285860000
-  }
-]
-
--------------------------------------------------------------------------------
-4. OPZIONI AGGIUNTIVE UTILI
--------------------------------------------------------------------------------
-- Anteprima senza scrivere su Firestore (`--dry-run`):
-    python3 tools/add_price_report.py --json tools/sample_reports.json --dry-run
-
-- Specificare manualmente il progetto Firebase (`--project-id`):
-    python3 tools/add_price_report.py --product "Acqua 1.5L" --price 0.35 --store-name "Lidl" --project-id "mio-progetto"
+MODI D'USO:
+  1. Interattivo:   python3 tools/add_price_report.py
+  2. Da shell:      python3 tools/add_price_report.py --product "Pasta Barilla 500g" --price 1.09 --store-id "osm_node_..."
+  3. Da file JSON:  python3 tools/add_price_report.py --json tools/datasets/base_catalog.json
+  4. Simulazione:   python3 tools/add_price_report.py --json tools/datasets/base_catalog.json --dry-run
 ===============================================================================
 """
 
@@ -154,9 +91,26 @@ def fetch_stores(project_id: str) -> dict[str, dict[str, Any]]:
     return stores_by_id
 
 
-def _normalize_timestamp_ms(value: Any) -> int:
+def _get_ordered_local_stores(stores_by_id: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    # Priorità ai supermercati di Cosenza (prefisso cs_ o lat < 40.5) ordinati per ID (cs_001, cs_002...)
+    local = [
+        s for s in stores_by_id.values()
+        if str(s.get("id", "")).startswith("cs_")
+        or (float(s.get("lat") or 0) != 0 and float(s.get("lat") or 0) < 40.5)
+    ]
+    if not local:
+        local = list(stores_by_id.values())
+    local.sort(key=lambda s: (str(s.get("id", "")), str(s.get("name", ""))))
+    return local
+
+
+def _normalize_timestamp_ms(value: Any, offset_minutes: Any = None) -> int:
     if value is None or value == "":
-        return int(time.time() * 1000)
+        base_ms = int(time.time() * 1000)
+        if offset_minutes is not None and str(offset_minutes).strip() != "":
+            base_ms += int(float(offset_minutes) * 60 * 1000)
+        return base_ms
+
     if isinstance(value, bool):
         raise ValueError("Il campo createdAt non può essere un booleano.")
     if isinstance(value, (int, float)):
@@ -175,6 +129,7 @@ def _normalize_timestamp_ms(value: Any) -> int:
 def build_report_document(
     item: dict[str, Any],
     stores_by_id: dict[str, dict[str, Any]],
+    local_stores_ordered: list[dict[str, Any]],
     default_reporter: str,
 ) -> dict[str, Any]:
     product_name = str(item.get("productName") or item.get("product_name") or "").strip()
@@ -187,7 +142,14 @@ def build_report_document(
     price = float(str(raw_price).strip().replace(",", "."))
 
     store_id = str(item.get("storeId") or item.get("store_id") or "").strip()
-    store_info = stores_by_id.get(store_id, {})
+    store_info: dict[str, Any] = {}
+
+    if store_id and store_id in stores_by_id:
+        store_info = stores_by_id[store_id]
+    elif "storeIndex" in item and item["storeIndex"] is not None and local_stores_ordered:
+        idx = int(item["storeIndex"]) % len(local_stores_ordered)
+        store_info = local_stores_ordered[idx]
+        store_id = str(store_info.get("id", ""))
 
     store_name = str(
         item.get("storeName")
@@ -197,7 +159,7 @@ def build_report_document(
     ).strip()
     if not store_name and not store_id:
         raise ValueError(
-            f"Specificare almeno 'storeId' o 'storeName' per '{product_name}'."
+            f"Specificare almeno 'storeId', 'storeIndex' o 'storeName' per '{product_name}'."
         )
     if not store_name:
         store_name = store_id
@@ -208,7 +170,8 @@ def build_report_document(
     lng = float(raw_lng) if raw_lng is not None and str(raw_lng).strip() != "" else 0.0
 
     created_at_ms = _normalize_timestamp_ms(
-        item.get("createdAt") if "createdAt" in item else item.get("created_at")
+        item.get("createdAt") if "createdAt" in item else item.get("created_at"),
+        offset_minutes=item.get("offsetMinutes"),
     )
 
     raw_reporter = (
@@ -278,7 +241,7 @@ def load_items_from_json(json_path: str) -> list[dict[str, Any]]:
 
 
 def _select_store_interactive(stores_by_id: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    ordered = sorted(stores_by_id.values(), key=lambda s: str(s.get("name", "")))
+    ordered = sorted(stores_by_id.values(), key=lambda s: (str(s.get("id", "")), str(s.get("name", ""))))
     if not ordered:
         return {"id": "", "name": "", "lat": 0.0, "lng": 0.0}
 
@@ -300,6 +263,7 @@ def _select_store_interactive(stores_by_id: dict[str, dict[str, Any]]) -> dict[s
 def run_interactive(
     project_id: str,
     stores_by_id: dict[str, dict[str, Any]],
+    local_stores_ordered: list[dict[str, Any]],
     default_reporter: str,
     dry_run: bool,
 ) -> list[dict[str, Any]]:
@@ -337,7 +301,7 @@ def run_interactive(
     if created_in:
         item["createdAt"] = int(created_in)
 
-    doc = build_report_document(item, stores_by_id, default_reporter)
+    doc = build_report_document(item, stores_by_id, local_stores_ordered, default_reporter)
     if not dry_run:
         doc_id = post_price_report(project_id, doc)
         doc["id"] = doc_id
@@ -401,6 +365,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[AVVISO] Impossibile leggere i supermercati da Firestore: {exc}", file=sys.stderr)
         stores_by_id = {}
 
+    local_stores_ordered = _get_ordered_local_stores(stores_by_id)
+
     raw_items: list[dict[str, Any]] = []
 
     if args.json_file:
@@ -430,6 +396,7 @@ def main(argv: list[str] | None = None) -> int:
             docs = run_interactive(
                 project_id=project_id,
                 stores_by_id=stores_by_id,
+                local_stores_ordered=local_stores_ordered,
                 default_reporter=args.reporter_id,
                 dry_run=args.dry_run,
             )
@@ -451,7 +418,12 @@ def main(argv: list[str] | None = None) -> int:
     inserted = 0
     for idx, raw in enumerate(raw_items, start=1):
         try:
-            doc = build_report_document(raw, stores_by_id, args.reporter_id)
+            doc = build_report_document(
+                raw,
+                stores_by_id,
+                local_stores_ordered,
+                args.reporter_id,
+            )
             if args.dry_run:
                 print(
                     f"  [{idx}] [DRY-RUN] {doc['productName']} — € {doc['price']:.2f} "
